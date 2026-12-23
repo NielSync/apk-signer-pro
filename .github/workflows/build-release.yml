@@ -1,3 +1,4 @@
+# Rolling `latest` prerelease: each successful run retargets `latest` and replaces one direct-download APK.
 name: Build Release APK
 
 on:
