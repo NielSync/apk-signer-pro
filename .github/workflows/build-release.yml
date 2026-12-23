@@ -1,0 +1,347 @@
+name: Build Release APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Never let two release runs publish to the rolling `latest` tag at once.
+concurrency:
+  group: build-release-latest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build, sign, and publish release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # Node 24 action releases, pinned to major versions (no deprecated Node 20 runtime).
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Validate signing configuration
+        id: signing
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          names=(RELEASE_KEYSTORE_B64 RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD RELEASE_STORE_PASSWORD)
+          configured=0
+          missing=()
+          for name in "${names[@]}"; do
+            if [ -n "${!name:-}" ]; then
+              configured=$((configured + 1))
+            else
+              missing+=("$name")
+            fi
+          done
+
+          if [ "$configured" -eq 0 ]; then
+            echo "::warning title=Debug signing fallback::No release signing secrets are configured (0/4). The published APK will be signed with the debug key."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "description=Debug keystore (fallback - release signing secrets not configured)" >> "$GITHUB_OUTPUT"
+          elif [ "$configured" -eq "${#names[@]}" ]; then
+            echo "All ${#names[@]} release signing secrets are configured; using release signing."
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "description=Release keystore (GitHub Secrets)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error title=Incomplete release signing configuration::Found ${configured}/4 release signing secrets. Missing: ${missing[*]}. Set all four RELEASE_* secrets to release-sign, or remove all four to use the debug fallback. Refusing to publish a half-signed APK."
+            exit 1
+          fi
+
+      - name: Resolve app version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error title=App version missing::Could not read versionName from app/build.gradle.kts."
+            exit 1
+          fi
+          if [[ ! "$VERSION_NAME" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "::error title=App version invalid::versionName '$VERSION_NAME' contains characters unsafe for a release asset name."
+            exit 1
+          fi
+          echo "version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "asset_name=Empty-Folder-Eraser-${VERSION_NAME}.apk" >> "$GITHUB_OUTPUT"
+          echo "App version: $VERSION_NAME"
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon clean assembleRelease
+
+      - name: Zipalign, sign, and verify APK
+        id: sign
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/build-tools" ]; then
+            echo "::error title=Android SDK not found::ANDROID_HOME/ANDROID_SDK_ROOT is unset or has no build-tools directory."
+            exit 1
+          fi
+          BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          if [ -z "$BUILD_TOOLS" ] || [ ! -x "$ZIPALIGN" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error title=Android build-tools incomplete::Could not find executable zipalign and apksigner under $SDK_ROOT/build-tools."
+            exit 1
+          fi
+          echo "Using Android build-tools: $BUILD_TOOLS"
+
+          SOURCE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$SOURCE_APK" ]; then
+            echo "::error title=Release APK missing::Expected a non-empty $SOURCE_APK after ./gradlew assembleRelease."
+            find app/build/outputs/apk -maxdepth 3 -type f -name '*.apk' -printf '%p (%s bytes)\n' 2>/dev/null || true
+            exit 1
+          fi
+
+          ALIGNED_APK="$RUNNER_TEMP/aligned-unsigned.apk"
+          SIGNED_DIR="$RUNNER_TEMP/release-asset"
+          SIGNED_APK="$SIGNED_DIR/$ASSET_NAME"
+          KEYSTORE_PATH="$RUNNER_TEMP/release-signing.keystore"
+          VERIFY_LOG="$RUNNER_TEMP/apksigner-verify.log"
+          mkdir -p "$SIGNED_DIR"
+          rm -f "$ALIGNED_APK" "$SIGNED_APK" "$KEYSTORE_PATH" "$VERIFY_LOG"
+
+          cleanup() {
+            rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+          }
+          trap cleanup EXIT
+
+          # 1. Align before signing.
+          "$ZIPALIGN" -f -p 4 "$SOURCE_APK" "$ALIGNED_APK"
+          if [ ! -s "$ALIGNED_APK" ]; then
+            echo "::error title=Zipalign failed::zipalign did not produce a non-empty aligned APK."
+            exit 1
+          fi
+
+          # 2. Sign with the release key only when all four secrets are present; otherwise use the debug fallback.
+          if [ "$SIGNING_MODE" = "release" ]; then
+            if ! printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"; then
+              echo "::error title=Release keystore decode failed::RELEASE_KEYSTORE_B64 is not valid base64."
+              exit 1
+            fi
+            if [ ! -s "$KEYSTORE_PATH" ]; then
+              echo "::error title=Release keystore empty::RELEASE_KEYSTORE_B64 decoded to an empty file."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env RELEASE_STORE_PASSWORD >/dev/null; then
+              echo "::error title=Release keystore unreadable::The decoded keystore could not be opened with RELEASE_STORE_PASSWORD."
+              exit 1
+            fi
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$RELEASE_KEY_ALIAS" \
+              --ks-pass env:RELEASE_STORE_PASSWORD \
+              --key-pass env:RELEASE_KEY_PASSWORD \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+          elif [ "$SIGNING_MODE" = "debug" ]; then
+            DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
+            if [ ! -s "$DEBUG_KEYSTORE" ]; then
+              echo "Debug keystore was not created by assembleRelease; generating it for the fallback signature."
+              mkdir -p "$HOME/.android"
+              keytool -genkeypair -noprompt \
+                -keystore "$DEBUG_KEYSTORE" \
+                -storepass android \
+                -keypass android \
+                -alias androiddebugkey \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+            fi
+            if [ ! -s "$DEBUG_KEYSTORE" ]; then
+              echo "::error title=Debug keystore missing::Could not create $DEBUG_KEYSTORE for the fallback signature."
+              exit 1
+            fi
+            "$APKSIGNER" sign \
+              --ks "$DEBUG_KEYSTORE" \
+              --ks-key-alias androiddebugkey \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+          else
+            echo "::error title=Unknown signing mode::Expected 'release' or 'debug', got '$SIGNING_MODE'."
+            exit 1
+          fi
+
+          if [ ! -s "$SIGNED_APK" ]; then
+            echo "::error title=Signed APK missing::apksigner did not produce a non-empty signed APK."
+            exit 1
+          fi
+
+          # 3. Verify the final signed APK and fail closed if verification fails.
+          "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK" | tee "$VERIFY_LOG"
+
+          CERT_SHA256="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
+          SIGNER_DN="$(sed -n 's/^Signer #1 certificate DN: //p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
+          if [ -z "$CERT_SHA256" ]; then
+            echo "::error title=Signer fingerprint missing::apksigner verify did not report a signer certificate SHA-256 digest."
+            exit 1
+          fi
+
+          APK_SHA256="$(sha256sum "$SIGNED_APK" | awk '{print $1}')"
+          APK_SIZE="$(stat -c '%s' "$SIGNED_APK")"
+          if [ -z "$APK_SHA256" ] || [ "$APK_SIZE" -le 0 ]; then
+            echo "::error title=Signed APK invalid::Could not compute the size and SHA-256 of the signed APK."
+            exit 1
+          fi
+
+          {
+            echo "apk_path=$SIGNED_APK"
+            echo "apk_sha256=$APK_SHA256"
+            echo "apk_size=$APK_SIZE"
+            echo "signer_sha256=$CERT_SHA256"
+            echo "signer_dn=$SIGNER_DN"
+          } >> "$GITHUB_OUTPUT"
+          echo "Signed APK SHA-256: $APK_SHA256"
+          echo "Signer certificate SHA-256: $CERT_SHA256"
+
+      - name: Publish rolling prerelease
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          APK_PATH: ${{ steps.sign.outputs.apk_path }}
+          APK_SHA256: ${{ steps.sign.outputs.apk_sha256 }}
+          APK_SIZE: ${{ steps.sign.outputs.apk_size }}
+          SIGNER_SHA256: ${{ steps.sign.outputs.signer_sha256 }}
+          SIGNING_DESCRIPTION: ${{ steps.signing.outputs.description }}
+        run: |
+          set -euo pipefail
+          TITLE="Latest build (v${VERSION})"
+          NOTES=$(cat <<EOF
+          Automated rolling build from \`main\`.
+
+          - App version: \`v${VERSION}\`
+          - Commit: [\`${GITHUB_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
+          - Signing: ${SIGNING_DESCRIPTION}
+          - Asset: \`${ASSET_NAME}\` (${APK_SIZE:-see asset} bytes)
+          - SHA-256 (\`${ASSET_NAME}\`): \`${APK_SHA256}\`
+          - Signer certificate SHA-256: \`${SIGNER_SHA256}\`
+
+          This prerelease always points at the newest successful build of \`${GITHUB_REF_NAME}\`; its asset is replaced on each run.
+          EOF
+          )
+
+          # Retarget the rolling `latest` tag to the commit of this run, creating it on first use.
+          if TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha' 2>/dev/null)"; then
+            echo "Moving tag latest from $TAG_SHA to $GITHUB_SHA"
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            echo "Creating tag latest at $GITHUB_SHA"
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/latest" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --prerelease
+          else
+            gh release create latest "$APK_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
+
+          # Replace the direct-download APK in place; never publish a ZIP artifact.
+          gh release upload latest "$APK_PATH" --clobber
+          echo "url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify published release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          APK_SHA256: ${{ steps.sign.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest")"
+          if ! printf '%s' "$RELEASE_JSON" | jq -e '.prerelease == true and .tag_name == "latest"' >/dev/null; then
+            echo "::error title=Release state invalid::The latest release is not a prerelease tagged latest."
+            exit 1
+          fi
+          ASSET_API_URL="$(printf '%s' "$RELEASE_JSON" | jq -r --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .url' | head -n 1)"
+          if [ -z "$ASSET_API_URL" ] || [ "$ASSET_API_URL" = "null" ]; then
+            echo "::error title=Release asset missing::The latest release has no asset named $ASSET_NAME."
+            exit 1
+          fi
+          curl --fail --location --silent --show-error \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header "Accept: application/octet-stream" \
+            --output "$RUNNER_TEMP/published.apk" \
+            "$ASSET_API_URL"
+          DOWNLOADED_SHA256="$(sha256sum "$RUNNER_TEMP/published.apk" | awk '{print $1}')"
+          if [ "$DOWNLOADED_SHA256" != "$APK_SHA256" ]; then
+            echo "::error title=Published asset mismatch::Downloaded SHA-256 $DOWNLOADED_SHA256 does not match signed APK SHA-256 $APK_SHA256."
+            exit 1
+          fi
+          echo "Published asset name: $ASSET_NAME"
+          echo "Published asset URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/${ASSET_NAME}"
+          echo "Published asset SHA-256: $DOWNLOADED_SHA256"
+
+      - name: Write job summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET_NAME: ${{ steps.version.outputs.asset_name }}
+          APK_SHA256: ${{ steps.sign.outputs.apk_sha256 }}
+          APK_SIZE: ${{ steps.sign.outputs.apk_size }}
+          SIGNER_SHA256: ${{ steps.sign.outputs.signer_sha256 }}
+          SIGNER_DN: ${{ steps.sign.outputs.signer_dn }}
+          SIGNING_DESCRIPTION: ${{ steps.signing.outputs.description }}
+          RELEASE_URL: ${{ steps.publish.outputs.url }}
+        run: |
+          set -euo pipefail
+          SIZE_MB="$(awk -v bytes="$APK_SIZE" 'BEGIN { printf "%.2f", bytes / 1048576 }')"
+          {
+            echo "## Release APK"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| App version | \`v${VERSION}\` |"
+            echo "| Commit | [\`${GITHUB_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) |"
+            echo "| Signing | ${SIGNING_DESCRIPTION} |"
+            echo "| Asset | [\`${ASSET_NAME}\`](${RELEASE_URL}) |"
+            echo "| Size | ${APK_SIZE} bytes (${SIZE_MB} MiB) |"
+            echo "| APK SHA-256 | \`${APK_SHA256}\` |"
+            echo "| Signer certificate SHA-256 | \`${SIGNER_SHA256}\` |"
+            echo "| Signer DN | \`${SIGNER_DN}\` |"
+            echo
+            echo "Direct download: <https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/${ASSET_NAME}>"
+          } >> "$GITHUB_STEP_SUMMARY"
