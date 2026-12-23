@@ -283,8 +283,16 @@ jobs:
               --prerelease
           fi
 
-          # Replace the direct-download APK in place; never publish a ZIP artifact.
+          # Replace the current direct-download APK in place; never publish a ZIP artifact.
           gh release upload latest "$APK_PATH" --clobber
+
+          # On a version bump, remove APKs published under older names so `latest` keeps one APK.
+          while IFS= read -r existing_asset; do
+            if [[ "$existing_asset" == *.apk && "$existing_asset" != "$ASSET_NAME" ]]; then
+              echo "Removing stale APK asset: $existing_asset"
+              gh release delete-asset latest "$existing_asset" --yes
+            fi
+          done < <(gh release view latest --json assets --jq '.assets[].name')
           echo "url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest" >> "$GITHUB_OUTPUT"
 
       - name: Verify published release asset
