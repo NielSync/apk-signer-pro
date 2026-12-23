@@ -204,8 +204,9 @@ jobs:
           # 3. Verify the final signed APK and fail closed if verification fails.
           "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK" | tee "$VERIFY_LOG"
 
-          CERT_SHA256="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
-          SIGNER_DN="$(sed -n 's/^Signer #1 certificate DN: //p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
+          # apksigner 37+ prints "V3.0 Signer: ..." / "V3.1 Signer: ..."; older releases print "Signer #1 ...".
+          CERT_SHA256="$(sed -nE 's/^.*Signer: certificate SHA-256 digest: ([0-9a-fA-F]+).*$/\1/p; s/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+).*$/\1/p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
+          SIGNER_DN="$(sed -nE 's/^.*Signer: certificate DN: (.*)$/\1/p; s/^Signer #1 certificate DN: (.*)$/\1/p' "$VERIFY_LOG" | head -n 1 | tr -d '\r')"
           if [ -z "$CERT_SHA256" ]; then
             echo "::error title=Signer fingerprint missing::apksigner verify did not report a signer certificate SHA-256 digest."
             exit 1
